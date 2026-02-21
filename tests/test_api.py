@@ -55,24 +55,3 @@ class TestGlobalExceptionHandlers:
         assert body["error"] == "INTERNAL_ERROR"
         assert body["message"] == "Internal server error"
         assert "secret" not in body["message"]
-
-
-STUB_ROUTES = [
-    ("POST", "/webhook/jobs"),
-    ("GET", "/jobs/some-id"),
-    ("GET", "/jobs/some-id/executions"),
-    ("POST", "/jobs/some-id/approve"),
-    ("POST", "/jobs/some-id/reject"),
-    ("PUT", "/hosts/host-1/blocks"),
-    ("GET", "/hosts/host-1/blocks"),
-    ("DELETE", "/hosts/host-1/blocks/DEPLOY"),
-]
-
-
-class TestStubRoutes:
-    @pytest.mark.anyio
-    @pytest.mark.parametrize(("method", "path"), STUB_ROUTES)
-    async def test_stub_returns_501(self, client, method: str, path: str):
-        resp = await client.request(method, path)
-        assert resp.status_code == 501
-        assert resp.json()["error"] == "NOT_IMPLEMENTED"
