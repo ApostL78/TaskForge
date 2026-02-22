@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 
 from pydantic import BaseModel, Field
 
@@ -15,3 +16,14 @@ class JobCreateSchema(BaseModel):
 
 class JobCreateResponseSchema(BaseModel):
     job_id: uuid.UUID
+
+
+class JobStatusResponseSchema(BaseModel):
+    id: uuid.UUID
+    external_id: str
+    command_type: CommandType
+    status: str
+    execution_counts: dict[str, int]
+    created_at: datetime
+
+    model_config = {"from_attributes": True}
