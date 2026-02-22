@@ -10,8 +10,8 @@ from app.services.job_service import create_job
 
 def _make_schema(**kwargs):
     defaults = {
-        "external_id": "deploy-42",
-        "command_type": CommandType.DEPLOY,
+        "external_id": "ping-42",
+        "command_type": CommandType.PING,
         "host_ids": [uuid.uuid4()],
         "payload": {"version": "2.1.0"},
     }
@@ -186,7 +186,7 @@ class TestExecutionDefaults:
 
     @pytest.mark.anyio
     async def test_execution_records_have_correct_defaults(self, mock_session):
-        """Assert execution defaults: status=QUEUED, attempt=0, max_retries=3, timeout_seconds=300."""
+        """Assert execution defaults: status=QUEUED (non-approval), attempt=0, max_retries=3, timeout_seconds=300."""
         job_id = uuid.uuid4()
         host_id = uuid.uuid4()
         schema = _make_schema(host_ids=[host_id])
@@ -219,7 +219,7 @@ class TestExecutionDefaults:
         assert len(queued_ids) == 1
         mock_session.flush.assert_awaited_once()
 
-        # Inspect the batch insert statement to verify AC#10 values
+        # Inspect the batch insert statement to verify execution record values
         assert len(captured_stmts) == 1, "Expected exactly one batch insert call"
         batch_stmt = captured_stmts[0]
         params = batch_stmt.compile().params

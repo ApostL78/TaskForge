@@ -7,7 +7,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.config import settings
 from app.exceptions import JobNotFoundError
-from app.models.enums import ExecutionStatus
+from app.models.approval import Approval
+from app.models.enums import ApprovalStatus, ExecutionStatus
 from app.models.execution import Execution
 from app.models.host import Host
 from app.models.job import Job
@@ -23,12 +24,14 @@ BATCH_SIZE = settings.batch_size
 async def create_job(
     session: AsyncSession, data: JobCreateSchema
 ) -> tuple[uuid.UUID, bool, list[uuid.UUID]]:
+    requires_approval = data.command_type.value in settings.approval_required_commands
+
     # Idempotent job insert via ON CONFLICT DO NOTHING
     stmt = pg_insert(Job).values(
         external_id=data.external_id,
         command_type=data.command_type,
         payload=data.payload,
-        requires_approval=False,
+        requires_approval=requires_approval,
     ).on_conflict_do_nothing(index_elements=["external_id"]).returning(Job.id)
 
     result = await session.execute(stmt)
@@ -54,7 +57,15 @@ async def create_job(
     logger.info("Resolved %d/%d hosts for job %s", len(resolved_host_ids), len(data.host_ids), job_id)
 
     if not resolved_host_ids:
+        if requires_approval:
+            await session.execute(
+                insert(Approval).values(job_id=job_id, status=ApprovalStatus.PENDING)
+            )
+            await session.flush()
+            logger.info("Created Approval (no hosts resolved) for job %s", job_id)
         return job_id, True, []
+
+    initial_status = ExecutionStatus.WAIT_APPROVAL if requires_approval else ExecutionStatus.QUEUED
 
     # Batch insert executions; attempt=0 overrides model server_default=1
     execution_records = [
@@ -62,7 +73,7 @@ async def create_job(
             "id": uuid.uuid4(),
             "job_id": job_id,
             "host_id": host_id,
-            "status": ExecutionStatus.QUEUED,
+            "status": initial_status,
             "attempt": 0,
             "max_retries": settings.max_retries,
             "timeout_seconds": settings.default_timeout_seconds,
@@ -70,13 +81,21 @@ async def create_job(
         for host_id in resolved_host_ids
     ]
 
-    queued_ids = [rec["id"] for rec in execution_records]
     for i in range(0, len(execution_records), BATCH_SIZE):
         batch = execution_records[i : i + BATCH_SIZE]
         await session.execute(insert(Execution).values(batch))
 
+    if requires_approval:
+        await session.execute(
+            insert(Approval).values(job_id=job_id, status=ApprovalStatus.PENDING)
+        )
+        await session.flush()
+        logger.info("Created %d WAIT_APPROVAL executions + Approval for job %s", len(execution_records), job_id)
+        return job_id, True, []
+
+    queued_ids = [rec["id"] for rec in execution_records]
     await session.flush()
-    logger.info("Created %d executions for job %s", len(queued_ids), job_id)
+    logger.info("Created %d QUEUED executions for job %s", len(queued_ids), job_id)
 
     return job_id, True, queued_ids
 

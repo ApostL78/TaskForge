@@ -8,41 +8,6 @@ from app.db.session import get_session
 from app.main import app
 
 
-class _FakeSession:
-    """Fake async session that simulates transaction context manager."""
-
-    def __init__(self):
-        self.execute = AsyncMock()
-        self.flush = AsyncMock()
-
-    def begin(self):
-        return self
-
-    async def __aenter__(self):
-        return self
-
-    async def __aexit__(self, *args):
-        pass
-
-
-def _override_session(fake_session):
-    async def _get():
-        yield fake_session
-    return _get
-
-
-@pytest.fixture
-def fake_session():
-    return _FakeSession()
-
-
-@pytest.fixture
-def client(fake_session):
-    app.dependency_overrides[get_session] = _override_session(fake_session)
-    yield AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
-    app.dependency_overrides.clear()
-
-
 class TestWebhookCreateJob:
     @pytest.mark.anyio
     @patch("app.api.webhook.execute_on_host")
@@ -138,7 +103,7 @@ class TestWebhookErrorPath:
 
 class TestDispatchAfterCommit:
     @pytest.mark.anyio
-    async def test_dispatch_called_after_commit(self):
+    async def test_dispatch_called_after_commit(self, override_session):
         call_order = []
 
         class _OrderTrackingSession:
@@ -166,7 +131,7 @@ class TestDispatchAfterCommit:
             mock_celery.delay = MagicMock(side_effect=track_delay)
 
             tracking_session = _OrderTrackingSession()
-            app.dependency_overrides[get_session] = _override_session(tracking_session)
+            app.dependency_overrides[get_session] = override_session(tracking_session)
 
             try:
                 async with AsyncClient(

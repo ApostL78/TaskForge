@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     pool_recycle: int = 3600
     connect_timeout: int = 10
     error_rate_threshold: float = 0.5
+    approval_required_commands: list[str] = ["DEPLOY"]
 
     model_config = {
         "env_prefix": "TASKFORGE_",
