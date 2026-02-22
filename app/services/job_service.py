@@ -11,6 +11,7 @@ from app.models.approval import Approval
 from app.models.enums import ApprovalStatus, ExecutionStatus
 from app.models.execution import Execution
 from app.models.host import Host
+from app.models.host_block import HostBlock
 from app.models.job import Job
 from app.schemas.execution import ExecutionResponseSchema
 from app.schemas.job import JobCreateSchema
@@ -65,38 +66,68 @@ async def create_job(
             logger.info("Created Approval (no hosts resolved) for job %s", job_id)
         return job_id, True, []
 
-    initial_status = ExecutionStatus.WAIT_APPROVAL if requires_approval else ExecutionStatus.QUEUED
+    # Query blocked hosts for this command type
+    blocked_result = await session.execute(
+        select(HostBlock.host_id)
+        .where(HostBlock.host_id.in_(resolved_host_ids))
+        .where(HostBlock.command_type == data.command_type)
+    )
+    blocked_host_ids = {r[0] for r in blocked_result.fetchall()}
 
-    # Batch insert executions; attempt=0 overrides model server_default=1
-    execution_records = [
-        {
-            "id": uuid.uuid4(),
+    if blocked_host_ids:
+        logger.info(
+            "Found %d blocked hosts for command_type=%s job=%s",
+            len(blocked_host_ids), data.command_type.value, job_id,
+        )
+
+    # Build execution records with per-host status
+    execution_records = []
+    queued_ids = []
+
+    for host_id in resolved_host_ids:
+        exec_id = uuid.uuid4()
+
+        if host_id in blocked_host_ids:
+            status = ExecutionStatus.BLOCKED
+        elif requires_approval:
+            status = ExecutionStatus.WAIT_APPROVAL
+        else:
+            status = ExecutionStatus.QUEUED
+            queued_ids.append(exec_id)
+
+        execution_records.append({
+            "id": exec_id,
             "job_id": job_id,
             "host_id": host_id,
-            "status": initial_status,
+            "status": status,
             "attempt": 0,
             "max_retries": settings.max_retries,
             "timeout_seconds": settings.default_timeout_seconds,
-        }
-        for host_id in resolved_host_ids
-    ]
+        })
 
     for i in range(0, len(execution_records), BATCH_SIZE):
         batch = execution_records[i : i + BATCH_SIZE]
         await session.execute(insert(Execution).values(batch))
+
+    blocked_count = len(blocked_host_ids)
 
     if requires_approval:
         await session.execute(
             insert(Approval).values(job_id=job_id, status=ApprovalStatus.PENDING)
         )
         await session.flush()
-        logger.info("Created %d WAIT_APPROVAL executions + Approval for job %s", len(execution_records), job_id)
+        wait_count = len(execution_records) - blocked_count
+        logger.info(
+            "Created %d WAIT_APPROVAL + %d BLOCKED executions + Approval for job %s",
+            wait_count, blocked_count, job_id,
+        )
         return job_id, True, []
 
-    queued_ids = [rec["id"] for rec in execution_records]
     await session.flush()
-    logger.info("Created %d QUEUED executions for job %s", len(queued_ids), job_id)
-
+    logger.info(
+        "Created %d QUEUED + %d BLOCKED executions for job %s",
+        len(queued_ids), blocked_count, job_id,
+    )
     return job_id, True, queued_ids
 
 

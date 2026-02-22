@@ -22,20 +22,13 @@ class TestApprovalRequestSchema:
 
 
 class TestCreateJobApprovalFlow:
-    """Tests for modified create_job() handling approval-required commands."""
-
-    @staticmethod
-    def _configure_settings(mock_settings):
-        mock_settings.approval_required_commands = ["DEPLOY"]
-        mock_settings.max_retries = 3
-        mock_settings.default_timeout_seconds = 300
-        mock_settings.batch_size = 500
+    """Tests for create_job() handling approval-required commands."""
 
     @pytest.mark.anyio
     @patch("app.services.job_service.settings")
-    async def test_approval_required_creates_wait_approval_executions(self, mock_settings):
+    async def test_approval_required_creates_wait_approval_executions(self, mock_settings, configure_settings):
         """DEPLOY command creates WAIT_APPROVAL executions + Approval record."""
-        self._configure_settings(mock_settings)
+        configure_settings(mock_settings)
 
         host_id = uuid.uuid4()
         job_id = uuid.uuid4()
@@ -48,7 +41,11 @@ class TestCreateJobApprovalFlow:
         host_result = MagicMock()
         host_result.fetchall.return_value = [(host_id,)]
 
-        session.execute = AsyncMock(side_effect=[insert_result, host_result, MagicMock(), MagicMock()])
+        # Block query result (no blocks)
+        blocked_result = MagicMock()
+        blocked_result.fetchall.return_value = []
+
+        session.execute = AsyncMock(side_effect=[insert_result, host_result, blocked_result, MagicMock(), MagicMock()])
         session.flush = AsyncMock()
 
         data = JobCreateSchema(
@@ -65,9 +62,9 @@ class TestCreateJobApprovalFlow:
 
     @pytest.mark.anyio
     @patch("app.services.job_service.settings")
-    async def test_approval_required_no_hosts_still_creates_approval(self, mock_settings):
+    async def test_approval_required_no_hosts_still_creates_approval(self, mock_settings, configure_settings):
         """DEPLOY with no resolved hosts still creates Approval record."""
-        self._configure_settings(mock_settings)
+        configure_settings(mock_settings)
 
         job_id = uuid.uuid4()
 
@@ -98,9 +95,9 @@ class TestCreateJobApprovalFlow:
 
     @pytest.mark.anyio
     @patch("app.services.job_service.settings")
-    async def test_non_approval_command_creates_queued_executions(self, mock_settings):
+    async def test_non_approval_command_creates_queued_executions(self, mock_settings, configure_settings):
         """PING command creates QUEUED executions, no Approval."""
-        self._configure_settings(mock_settings)
+        configure_settings(mock_settings)
 
         host_id = uuid.uuid4()
         job_id = uuid.uuid4()
@@ -113,7 +110,11 @@ class TestCreateJobApprovalFlow:
         host_result = MagicMock()
         host_result.fetchall.return_value = [(host_id,)]
 
-        session.execute = AsyncMock(side_effect=[insert_result, host_result, MagicMock()])
+        # Block query result (no blocks)
+        blocked_result = MagicMock()
+        blocked_result.fetchall.return_value = []
+
+        session.execute = AsyncMock(side_effect=[insert_result, host_result, blocked_result, MagicMock()])
         session.flush = AsyncMock()
 
         data = JobCreateSchema(
@@ -127,7 +128,6 @@ class TestCreateJobApprovalFlow:
         assert result_job_id == job_id
         assert is_new is True
         assert len(queued_ids) == 1
-
 
 
 class TestApproveJobService:
@@ -287,7 +287,6 @@ class TestSelectForUpdateConcurrency:
         select_stmt = select_call[0][0]
         compiled_sql = str(select_stmt.compile(compile_kwargs={"literal_binds": True}))
         assert "FOR UPDATE" in compiled_sql
-
 
 
 class TestApproveEndpoint:
@@ -467,7 +466,6 @@ class TestRejectEndpoint:
                 json={"decided_by": ""},
             )
         assert resp.status_code == 422
-
 
 
 class TestWebhookApprovalIntegration:

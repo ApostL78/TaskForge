@@ -3,6 +3,7 @@ from unittest.mock import AsyncMock
 import pytest
 from httpx import ASGITransport, AsyncClient
 
+from app.config import Settings
 from app.db.session import get_session
 from app.main import app
 
@@ -14,9 +15,6 @@ def anyio_backend():
 
 @pytest.fixture
 def settings():
-    """Isolated Settings instance for testing (no env file side effects)."""
-    from app.config import Settings
-
     return Settings(
         _env_file=None,
         database_url="postgresql+asyncpg://test:test@localhost/test",
@@ -63,3 +61,15 @@ def client(fake_session):
 def override_session():
     """Returns _override_session factory for tests that need custom session overrides."""
     return _override_session
+
+
+def _configure_settings(mock_settings):
+    mock_settings.approval_required_commands = ["DEPLOY"]
+    mock_settings.max_retries = 3
+    mock_settings.default_timeout_seconds = 300
+    mock_settings.batch_size = 500
+
+
+@pytest.fixture
+def configure_settings():
+    return _configure_settings

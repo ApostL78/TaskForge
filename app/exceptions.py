@@ -25,3 +25,8 @@ class InvalidTransitionError(TaskForgeError):
 class ApprovalAlreadyDecidedError(TaskForgeError):
     status_code = 409
     error_code = "APPROVAL_ALREADY_DECIDED"
+
+
+class BlockNotFoundError(TaskForgeError):
+    status_code = 404
+    error_code = "BLOCK_NOT_FOUND"

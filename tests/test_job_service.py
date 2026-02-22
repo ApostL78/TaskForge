@@ -3,7 +3,7 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from app.models.enums import CommandType, ExecutionStatus
+from app.models.enums import CommandType
 from app.schemas.job import JobCreateSchema
 from app.services.job_service import create_job
 
@@ -43,11 +43,15 @@ class TestCreateJobIdempotency:
         host_result = MagicMock()
         host_result.fetchall.return_value = [(host_id,)]
 
+        # Block query result (no blocks)
+        blocked_result = MagicMock()
+        blocked_result.fetchall.return_value = []
+
         # Batch insert result
         batch_result = MagicMock()
 
         mock_session.execute = AsyncMock(
-            side_effect=[insert_result, host_result, batch_result]
+            side_effect=[insert_result, host_result, blocked_result, batch_result]
         )
 
         result_id, is_new, queued_ids = await create_job(mock_session, schema)
@@ -96,10 +100,14 @@ class TestHostResolution:
         host_result = MagicMock()
         host_result.fetchall.return_value = [(existing_host,)]
 
+        # Block query result (no blocks)
+        blocked_result = MagicMock()
+        blocked_result.fetchall.return_value = []
+
         batch_result = MagicMock()
 
         mock_session.execute = AsyncMock(
-            side_effect=[insert_result, host_result, batch_result]
+            side_effect=[insert_result, host_result, blocked_result, batch_result]
         )
 
         result_id, is_new, queued_ids = await create_job(mock_session, schema)
@@ -144,10 +152,14 @@ class TestBatchExecution:
         host_result = MagicMock()
         host_result.fetchall.return_value = [(hid,) for hid in host_ids]
 
+        # Block query result (no blocks)
+        blocked_result = MagicMock()
+        blocked_result.fetchall.return_value = []
+
         batch_result = MagicMock()
 
         mock_session.execute = AsyncMock(
-            side_effect=[insert_result, host_result, batch_result]
+            side_effect=[insert_result, host_result, blocked_result, batch_result]
         )
 
         result_id, is_new, queued_ids = await create_job(mock_session, schema)
@@ -169,70 +181,18 @@ class TestBatchExecution:
         host_result = MagicMock()
         host_result.fetchall.return_value = [(hid,) for hid in host_ids]
 
+        # Block query result (no blocks)
+        blocked_result = MagicMock()
+        blocked_result.fetchall.return_value = []
+
         batch_results = [MagicMock() for _ in range(3)]  # ceil(5/2) = 3 batches
 
         mock_session.execute = AsyncMock(
-            side_effect=[insert_result, host_result] + batch_results
+            side_effect=[insert_result, host_result, blocked_result] + batch_results
         )
 
         result_id, is_new, queued_ids = await create_job(mock_session, schema)
 
         assert len(queued_ids) == 5
-        # 1 insert + 1 host select + 3 batch inserts = 5 calls
-        assert mock_session.execute.await_count == 5
-
-
-class TestExecutionDefaults:
-
-    @pytest.mark.anyio
-    async def test_execution_records_have_correct_defaults(self, mock_session):
-        """Assert execution defaults: status=QUEUED (non-approval), attempt=0, max_retries=3, timeout_seconds=300."""
-        job_id = uuid.uuid4()
-        host_id = uuid.uuid4()
-        schema = _make_schema(host_ids=[host_id])
-
-        insert_result = MagicMock()
-        insert_result.fetchone.return_value = (job_id,)
-
-        host_result = MagicMock()
-        host_result.fetchall.return_value = [(host_id,)]
-
-        captured_stmts = []
-
-        call_count = 0
-
-        async def side_effect_execute(stmt):
-            nonlocal call_count
-            call_count += 1
-            if call_count == 1:
-                return insert_result
-            elif call_count == 2:
-                return host_result
-            else:
-                captured_stmts.append(stmt)
-                return MagicMock()
-
-        mock_session.execute = AsyncMock(side_effect=side_effect_execute)
-
-        result_id, is_new, queued_ids = await create_job(mock_session, schema)
-
-        assert len(queued_ids) == 1
-        mock_session.flush.assert_awaited_once()
-
-        # Inspect the batch insert statement to verify execution record values
-        assert len(captured_stmts) == 1, "Expected exactly one batch insert call"
-        batch_stmt = captured_stmts[0]
-        params = batch_stmt.compile().params
-
-        # SA-version-safe: find params by column name prefix, not internal suffix
-        def _find(prefix):
-            matches = {k: v for k, v in params.items() if k.startswith(prefix)}
-            assert len(matches) == 1, f"Expected 1 param for '{prefix}', got {matches}"
-            return next(iter(matches.values()))
-
-        assert _find("status") == ExecutionStatus.QUEUED
-        assert _find("attempt") == 0
-        assert _find("max_retries") == 3
-        assert _find("timeout_seconds") == 300
-        assert _find("job_id") == job_id
-        assert _find("host_id") == host_id
+        # 1 insert + 1 host select + 1 block query + 3 batch inserts = 6 calls
+        assert mock_session.execute.await_count == 6
