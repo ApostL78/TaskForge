@@ -56,6 +56,7 @@ app = FastAPI(title="TaskForge Agent Simulator", version="0.1.0")
 class ExecuteRequest(BaseModel):
     execution_id: str
     command_type: str
+    host_id: str = ""
     payload: dict
 
 

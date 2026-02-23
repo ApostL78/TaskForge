@@ -8,7 +8,7 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.config import settings
 from app.exceptions import JobNotFoundError
 from app.models.approval import Approval
-from app.models.enums import ApprovalStatus, ExecutionStatus
+from app.models.enums import ApprovalStatus, CommandType, ExecutionStatus
 from app.models.execution import Execution
 from app.models.host import Host
 from app.models.host_block import HostBlock
@@ -22,9 +22,58 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = settings.batch_size
 
 
+async def _resolve_hosts(
+    session: AsyncSession, host_ids: list[uuid.UUID]
+) -> list[uuid.UUID]:
+    result = await session.execute(select(Host.id).where(Host.id.in_(host_ids)))
+    return [r[0] for r in result.fetchall()]
+
+
+async def _get_blocked_host_ids(
+    session: AsyncSession, host_ids: list[uuid.UUID], command_type: CommandType
+) -> set[uuid.UUID]:
+    result = await session.execute(
+        select(HostBlock.host_id)
+        .where(HostBlock.host_id.in_(host_ids))
+        .where(HostBlock.command_type == command_type)
+    )
+    return {r[0] for r in result.fetchall()}
+
+
+def _build_execution_records(
+    job_id: uuid.UUID,
+    host_ids: list[uuid.UUID],
+    blocked_host_ids: set[uuid.UUID],
+    requires_approval: bool,
+) -> tuple[list[dict], list[uuid.UUID]]:
+    """Build execution insert dicts and collect queued IDs for dispatch."""
+    records = []
+    queued_ids = []
+    for host_id in host_ids:
+        exec_id = uuid.uuid4()
+        if host_id in blocked_host_ids:
+            status = ExecutionStatus.BLOCKED
+        elif requires_approval:
+            status = ExecutionStatus.WAIT_APPROVAL
+        else:
+            status = ExecutionStatus.QUEUED
+            queued_ids.append(exec_id)
+        records.append({
+            "id": exec_id,
+            "job_id": job_id,
+            "host_id": host_id,
+            "status": status,
+            "attempt": 0,
+            "max_retries": settings.max_retries,
+            "timeout_seconds": settings.default_timeout_seconds,
+        })
+    return records, queued_ids
+
+
 async def create_job(
     session: AsyncSession, data: JobCreateSchema
 ) -> tuple[uuid.UUID, bool, list[uuid.UUID]]:
+    """Create a job idempotently, resolve hosts, and insert executions."""
     requires_approval = data.command_type.value in settings.approval_required_commands
 
     # Idempotent job insert via ON CONFLICT DO NOTHING
@@ -39,22 +88,17 @@ async def create_job(
     row = result.fetchone()
 
     if row is None:
-        # Duplicate external_id -- fetch existing job
         existing = await session.execute(
             select(Job.id).where(Job.external_id == data.external_id)
         )
         job_id = existing.scalar_one()
-        logger.info("Duplicate job external_id=%s, returning existing job_id=%s", data.external_id, job_id)
+        logger.info("Duplicate job, external_id=%s job_id=%s", data.external_id, job_id)
         return job_id, False, []
 
     job_id = row[0]
-    logger.info("Created new job external_id=%s, job_id=%s", data.external_id, job_id)
+    logger.info("Created job, external_id=%s job_id=%s", data.external_id, job_id)
 
-    # Resolve hosts -- skip non-existent
-    host_result = await session.execute(
-        select(Host.id).where(Host.id.in_(data.host_ids))
-    )
-    resolved_host_ids = [r[0] for r in host_result.fetchall()]
+    resolved_host_ids = await _resolve_hosts(session, data.host_ids)
     logger.info("Resolved %d/%d hosts for job %s", len(resolved_host_ids), len(data.host_ids), job_id)
 
     if not resolved_host_ids:
@@ -63,47 +107,19 @@ async def create_job(
                 insert(Approval).values(job_id=job_id, status=ApprovalStatus.PENDING)
             )
             await session.flush()
-            logger.info("Created Approval (no hosts resolved) for job %s", job_id)
+            logger.info("Created Approval (no hosts) for job %s", job_id)
         return job_id, True, []
 
-    # Query blocked hosts for this command type
-    blocked_result = await session.execute(
-        select(HostBlock.host_id)
-        .where(HostBlock.host_id.in_(resolved_host_ids))
-        .where(HostBlock.command_type == data.command_type)
-    )
-    blocked_host_ids = {r[0] for r in blocked_result.fetchall()}
-
+    blocked_host_ids = await _get_blocked_host_ids(session, resolved_host_ids, data.command_type)
     if blocked_host_ids:
         logger.info(
-            "Found %d blocked hosts for command_type=%s job=%s",
+            "Found %d blocked hosts, command_type=%s job=%s",
             len(blocked_host_ids), data.command_type.value, job_id,
         )
 
-    # Build execution records with per-host status
-    execution_records = []
-    queued_ids = []
-
-    for host_id in resolved_host_ids:
-        exec_id = uuid.uuid4()
-
-        if host_id in blocked_host_ids:
-            status = ExecutionStatus.BLOCKED
-        elif requires_approval:
-            status = ExecutionStatus.WAIT_APPROVAL
-        else:
-            status = ExecutionStatus.QUEUED
-            queued_ids.append(exec_id)
-
-        execution_records.append({
-            "id": exec_id,
-            "job_id": job_id,
-            "host_id": host_id,
-            "status": status,
-            "attempt": 0,
-            "max_retries": settings.max_retries,
-            "timeout_seconds": settings.default_timeout_seconds,
-        })
+    execution_records, queued_ids = _build_execution_records(
+        job_id, resolved_host_ids, blocked_host_ids, requires_approval,
+    )
 
     for i in range(0, len(execution_records), BATCH_SIZE):
         batch = execution_records[i : i + BATCH_SIZE]
@@ -116,10 +132,9 @@ async def create_job(
             insert(Approval).values(job_id=job_id, status=ApprovalStatus.PENDING)
         )
         await session.flush()
-        wait_count = len(execution_records) - blocked_count
         logger.info(
-            "Created %d WAIT_APPROVAL + %d BLOCKED executions + Approval for job %s",
-            wait_count, blocked_count, job_id,
+            "Created %d WAIT_APPROVAL + %d BLOCKED executions for job %s",
+            len(execution_records) - blocked_count, blocked_count, job_id,
         )
         return job_id, True, []
 
@@ -132,6 +147,7 @@ async def create_job(
 
 
 def _compute_overall_status(counts: dict[str, int]) -> str:
+    """Derive aggregate job status from per-status execution counts."""
     if not counts:
         return "NEW"
 
@@ -157,6 +173,7 @@ def _compute_overall_status(counts: dict[str, int]) -> str:
 
 
 async def get_job_status(session: AsyncSession, job_id: uuid.UUID) -> dict:
+    """Return job metadata with aggregated execution status counts."""
     job_result = await session.execute(
         select(Job.id, Job.external_id, Job.command_type, Job.created_at)
         .where(Job.id == job_id)
@@ -192,6 +209,7 @@ async def get_job_executions(
     page: int = 1,
     size: int = 20,
 ) -> dict:
+    """Return paginated executions for a job with optional status filter."""
     count_query = select(func.count()).select_from(Execution).where(Execution.job_id == job_id)
     items_query = select(Execution).where(Execution.job_id == job_id)
 

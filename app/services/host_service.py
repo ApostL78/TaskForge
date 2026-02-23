@@ -13,6 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 async def _verify_host_exists(session: AsyncSession, host_id: uuid.UUID) -> None:
+    """Raise HostNotFoundError if host does not exist."""
     result = await session.execute(select(Host.id).where(Host.id == host_id))
     if result.scalar_one_or_none() is None:
         raise HostNotFoundError(f"Host {host_id} not found")
@@ -21,6 +22,7 @@ async def _verify_host_exists(session: AsyncSession, host_id: uuid.UUID) -> None
 async def set_blocks(
     session: AsyncSession, host_id: uuid.UUID, command_types: list[CommandType]
 ) -> list[str]:
+    """Replace all blocks for a host with the given command types."""
     await _verify_host_exists(session, host_id)
 
     await session.execute(
@@ -45,6 +47,7 @@ async def set_blocks(
 async def get_blocks(
     session: AsyncSession, host_id: uuid.UUID
 ) -> list[str]:
+    """Return sorted list of blocked command type names for a host."""
     await _verify_host_exists(session, host_id)
 
     result = await session.execute(

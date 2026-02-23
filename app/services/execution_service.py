@@ -17,6 +17,10 @@ logger = logging.getLogger(__name__)
 RETRYABLE_STATUS_CODES = {502, 503, 504}
 PERMANENT_STATUS_CODES = {400, 422}
 
+BACKOFF_BASE = 2
+BACKOFF_MAX_DELAY = 60
+JITTER_MAX = 1.0
+
 
 def transition_to(execution: Execution, new_status: ExecutionStatus) -> None:
     """Enforce state machine. Raises InvalidTransitionError on invalid transition."""
@@ -83,12 +87,19 @@ def process_execution(session: Session, execution_id: str) -> float | None:
         )
         return None
 
+    return _call_agent(execution)
+
+
+def _call_agent(execution: Execution) -> float | None:
+    """Send execution payload to agent and classify response."""
     agent_payload = {
         "execution_id": str(execution.id),
         "command_type": execution.job.command_type.value,
         "host_id": str(execution.host_id),
         "payload": execution.job.payload or {},
     }
+
+    execution_id = str(execution.id)
 
     try:
         response = httpx.post(
@@ -147,6 +158,7 @@ def process_execution(session: Session, execution_id: str) -> float | None:
 
 
 def _handle_retryable_error(execution: Execution, error_detail: str) -> float | None:
+    """Increment attempt and return retry delay, or fail if retries exhausted."""
     execution.attempt += 1
 
     if execution.attempt >= execution.max_retries:
@@ -160,7 +172,7 @@ def _handle_retryable_error(execution: Execution, error_detail: str) -> float | 
         )
         return None
 
-    delay = min(2 * (2 ** execution.attempt), 60) + random.uniform(0, 1)
+    delay = min(BACKOFF_BASE * (2 ** execution.attempt), BACKOFF_MAX_DELAY) + random.uniform(0, JITTER_MAX)
     logger.warning(
         "Retry scheduled, execution_id=%s attempt=%d delay=%.1f",
         execution.id, execution.attempt, delay,
